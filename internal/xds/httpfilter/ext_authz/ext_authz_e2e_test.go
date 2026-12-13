@@ -114,8 +114,16 @@ func (s *testExtAuthzServer) Check(ctx context.Context, req *v3authpb.CheckReque
 // listener address.
 func startTestAuthzServer(t *testing.T, checkFunc func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error)) string {
 	t.Helper()
+	return startTestAuthzServerWithEnv(t, &envconfig.XDSClientExtAuthzEnabled, checkFunc)
+}
 
-	testutils.SetEnvConfig(t, &envconfig.XDSClientExtAuthzEnabled, true)
+// startTestAuthzServerWithEnv is like startTestAuthzServer, but enables the
+// ext_authz filter through the given environment variable, which is either
+// the client-side or the server-side one.
+func startTestAuthzServerWithEnv(t *testing.T, envVar *bool, checkFunc func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error)) string {
+	t.Helper()
+
+	testutils.SetEnvConfig(t, envVar, true)
 	iextauthz.RegisterForTesting()
 
 	t.Cleanup(func() {
@@ -164,6 +172,18 @@ func extAuthzHTTPFilter(authServerAddr string, extAuthzConfig *v3extauthzfilterp
 func startTestServiceBackend(t *testing.T, respHeaders metadata.MD) (*stubserver.StubServer, chan metadata.MD, chan metadata.MD) {
 	t.Helper()
 
+	ss, gotUnaryMD, gotStreamingMD := newTestServiceBackend(t, respHeaders)
+	stubserver.StartTestService(t, ss)
+	t.Cleanup(ss.Stop)
+	return ss, gotUnaryMD, gotStreamingMD
+}
+
+// newTestServiceBackend is like startTestServiceBackend, but does not start
+// the test service backend, leaving it to the caller to choose the server to
+// serve it from.
+func newTestServiceBackend(t *testing.T, respHeaders metadata.MD) (*stubserver.StubServer, chan metadata.MD, chan metadata.MD) {
+	t.Helper()
+
 	gotUnaryMD := make(chan metadata.MD, 1)
 	gotStreamingMD := make(chan metadata.MD, 1)
 	ss := &stubserver.StubServer{
@@ -207,8 +227,6 @@ func startTestServiceBackend(t *testing.T, respHeaders metadata.MD) (*stubserver
 			}
 		},
 	}
-	stubserver.StartTestService(t, ss)
-	t.Cleanup(ss.Stop)
 	return ss, gotUnaryMD, gotStreamingMD
 }
 
@@ -226,6 +244,12 @@ func makeUnaryRPC(ctx context.Context, t *testing.T, cc *grpc.ClientConn, wantSt
 	if len(wantRespHeaders) > 0 {
 		t.Skip("Unary RPC response header mutation with CallOption is currently not supported")
 	}
+	return verifyUnaryRPC(ctx, t, cc, wantStatus, wantRespHeaders, wantTrailers, headersCh, wantHeaders)
+}
+
+// verifyUnaryRPC is like makeUnaryRPC, but never skips the test.
+func verifyUnaryRPC(ctx context.Context, t *testing.T, cc *grpc.ClientConn, wantStatus codes.Code, wantRespHeaders, wantTrailers metadata.MD, headersCh chan metadata.MD, wantHeaders metadata.MD) error {
+	t.Helper()
 	client := testgrpc.NewTestServiceClient(cc)
 	var gotRespHeaders, gotTrailers metadata.MD
 	_, err := client.EmptyCall(ctx, &testpb.Empty{}, grpc.Header(&gotRespHeaders), grpc.Trailer(&gotTrailers))
@@ -2346,4 +2370,27 @@ func (s) TestExtAuthz_ClientMetrics(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Test verifies that the filter is not supported on the client side when it is
+// enabled only on the server side, since gRFC A92 guards each side with its
+// own environment variable. Verifies that RPCs fail, as the client rejects a
+// Listener resource that configures the filter.
+func (s) TestExtAuthz_EnabledOnServerOnly_ListenerRejected(t *testing.T) {
+	// Enable the filter on the server side only.
+	testutils.SetEnvConfig(t, &envconfig.XDSClientExtAuthzEnabled, false)
+	authAddr := startTestAuthzServerWithEnv(t, &envconfig.XDSServerExtAuthzEnabled, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+		return &v3authpb.CheckResponse{Status: &statuspb.Status{Code: int32(codes.OK)}}, nil
+	})
+
+	backend, _, _ := startTestServiceBackend(t, nil)
+
+	cc := setupTestClient(t, authAddr, &v3extauthzfilterpb.ExtAuthz{}, backend.Address)
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	// RPCs fail with UNAVAILABLE, since the client rejects the Listener
+	// resource.
+	makeUnaryRPC(ctx, t, cc, codes.Unavailable, nil, nil, nil, nil)
 }
